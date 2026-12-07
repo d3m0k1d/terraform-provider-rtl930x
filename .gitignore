@@ -8,3 +8,6 @@ testdata/
 *.log
 *.out
 coverage.*
+
+cmd/switch-test/
+testdata/
