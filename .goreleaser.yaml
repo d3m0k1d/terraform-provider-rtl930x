@@ -1,0 +1,45 @@
+version: 2
+
+project_name: terraform-provider-rtl930x
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: provider
+    main: .
+    binary: terraform-provider-rtl930x
+    env:
+      - CGO_ENABLED=0
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    ignore:
+      - goos: windows
+        goarch: arm64
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+
+archives:
+  - formats: [zip]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: checksums.txt
+
+signs:
+  - artifacts: checksum
+    cmd: gpg
+    args:
+      - --batch
+      - --local-user
+      - 426AEF417895706D
+      - --output
+      - ${signature}
+      - --detach-sign
+      - ${artifact}
+
+release:
+  github:
+    owner: d3m0k1d
+    name: terraform-provider-rtl930x
