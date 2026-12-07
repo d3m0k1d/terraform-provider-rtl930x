@@ -3,12 +3,13 @@ package client
 import (
 	"bufio"
 	"fmt"
-	"golang.org/x/crypto/ssh"
 	"io"
 	"net"
 	"regexp"
 	"strings"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 )
 
 type Config struct {
@@ -158,6 +159,7 @@ func (c *Client) Configure(commands ...string) error {
 	}
 	return nil
 }
+
 func New(config Config) *Client {
 	promptPattern := `^[[:alnum:]_.-]+(?:\([^\r\n]*\))?[#>]$`
 	if config.Hostname != "" {
