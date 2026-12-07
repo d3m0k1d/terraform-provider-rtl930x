@@ -25,7 +25,7 @@ archives:
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
 
 checksum:
-  name_template: checksums.txt
+  name_template: "terraform-provider-rtl930x_{{ .Version }}_SHA256SUMS"
 
 signs:
   - artifacts: checksum
