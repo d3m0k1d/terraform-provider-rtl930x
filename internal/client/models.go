@@ -1,3 +1,4 @@
+// Package client provides SSH-backed operations for RTL930x-compatible switches.
 package client
 
 type VLAN struct {
