@@ -9,6 +9,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
 var (
@@ -51,23 +52,40 @@ func (p *rtl930x) Schema(ctx context.Context, _ provider.SchemaRequest, resp *pr
 				Required:            true,
 				Sensitive:           true,
 			},
+			"port": schema.Int64Attribute{
+				MarkdownDescription: "SSH port on the device. Defaults to 22.",
+				Optional:            true,
+			},
 		},
 	}
 }
 
 func (p *rtl930x) Configure(_ context.Context, req provider.ConfigureRequest, resp *provider.ConfigureResponse) {
 	var config struct {
-		Hostname string `tfsdk:"hostname"`
-		Username string `tfsdk:"username"`
-		Password string `tfsdk:"password"`
+		Hostname string      `tfsdk:"hostname"`
+		Username string      `tfsdk:"username"`
+		Password string      `tfsdk:"password"`
+		Port     types.Int64 `tfsdk:"port"`
 	}
 	if diags := req.Config.Get(context.Background(), &config); diags.HasError() {
 		resp.Diagnostics.Append(diags...)
 		return
 	}
+	port := int64(22)
+	if config.Port.IsUnknown() {
+		resp.Diagnostics.AddError("invalid SSH port", "The provider port must be known during configuration.")
+		return
+	}
+	if !config.Port.IsNull() {
+		port = config.Port.ValueInt64()
+	}
+	if port < 1 || port > 65535 {
+		resp.Diagnostics.AddError("invalid SSH port", "The provider port must be between 1 and 65535.")
+		return
+	}
 	p.client = client.New(client.Config{
 		Host:     config.Hostname,
-		Port:     22,
+		Port:     uint16(port),
 		Username: config.Username,
 		Password: config.Password,
 	})
@@ -80,9 +98,9 @@ func (p *rtl930x) Actions(_ context.Context) []func() action.Action {
 }
 
 func (p *rtl930x) Resources(_ context.Context) []func() resource.Resource {
-	return []func() resource.Resource{NewVLANResource}
+	return []func() resource.Resource{NewVLANResource, NewVLANIPv4Resource, NewDHCPPoolResource, NewDHCPExclusionResource, NewDHCPRelayOptionResource, NewDHCPServerResource}
 }
 
 func (p *rtl930x) DataSources(_ context.Context) []func() datasource.DataSource {
-	return []func() datasource.DataSource{NewVLANDataSource}
+	return []func() datasource.DataSource{NewVLANDataSource, NewDHCPRelayInformationDataSource}
 }

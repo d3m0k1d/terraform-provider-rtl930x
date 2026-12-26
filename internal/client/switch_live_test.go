@@ -45,4 +45,19 @@ func TestSwitchListVLANsLive(t *testing.T) {
 		t.Fatalf("parsed no VLANs from output: %q", raw)
 	}
 	t.Logf("parsed VLANs: %+v", vlans)
+
+	vlan, found, err := switchClient.VLANByID(1)
+	if err != nil {
+		t.Fatalf("show vlan id 1: %v", err)
+	}
+	if !found || vlan.ID != 1 {
+		t.Fatalf("show vlan id 1 returned (%+v, %v); want VLAN 1", vlan, found)
+	}
+	_, found, err = switchClient.VLANByID(4093)
+	if err != nil {
+		t.Fatalf("show vlan id 4093: %v", err)
+	}
+	if found {
+		t.Fatal("VLAN 4093 unexpectedly exists on the live switch")
+	}
 }
