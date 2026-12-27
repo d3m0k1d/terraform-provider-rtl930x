@@ -49,6 +49,15 @@ Do not store switch credentials in source control; use a sensitive Terraform var
 - [`rtl930x_vlan_ipv4`](resources/vlan_ipv4.md)
 - [`rtl930x_dhcp_pool`](resources/dhcp_pool.md)
 - [`rtl930x_dhcp_server`](resources/dhcp_server.md)
+- [`rtl930x_static_route`](resources/static_route.md)
+- [`rtl930x_ethernet_port_mode`](resources/ethernet_port_mode.md)
+- [`rtl930x_ethernet_port_access_vlan`](resources/ethernet_port_access_vlan.md)
+- [`rtl930x_ethernet_port_trunk_allowed_vlan`](resources/ethernet_port_trunk_allowed_vlan.md)
+- [`rtl930x_ethernet_port_admin_state`](resources/ethernet_port_admin_state.md)
+- [`rtl930x_ethernet_port_description`](resources/ethernet_port_description.md)
+- [`rtl930x_ospf_network`](resources/ospf_network.md)
+- [`rtl930x_acl_ipv4_any_rule`](resources/acl_ipv4_any_rule.md)
+- [`rtl930x_acl_inbound_binding`](resources/acl_inbound_binding.md)
 - [`rtl930x_dhcp_excluded_address`](resources/dhcp_excluded_address.md)
 - [`rtl930x_dhcp_relay_option82`](resources/dhcp_relay_option82.md)
 
@@ -59,6 +68,6 @@ Do not store switch credentials in source control; use a sensitive Terraform var
 
 ## Important Limitations
 
-The provider can manage the global DHCP service line, but relay destinations and broader relay configuration are not managed. Do not infer relay activation from managing a pool or Option 82. The global DHCP server resource lifecycle was verified against a local SSH fixture; the user separately confirmed that the disable command works on their firmware, though the assistant did not execute it on the physical switch. The management address is especially sensitive: changing its VLAN interface address can interrupt SSH access. Validate plans and use an independent recovery path before applying network changes.
+The provider can manage static IPv4 routes (`ip route`) and OSPF network-to-area statements, but the tested firmware did not recognize `ip routing`; the provider cannot enable global routing. OSPF router-level settings beyond network statements are not managed. Physical-port support covers mode, access VLAN, one numeric trunk allowed VLAN, administrative state, and description; trunk native VLAN and general allowed-list forms are not managed. ACL support is limited to one unbound wildcard IPv4 permit/deny rule per resource and inbound binding of an existing named ACL; general ACL expressions and outbound bindings are not managed. DHCP relay destinations and broader relay configuration are also not managed. The management address is especially sensitive: changing its VLAN interface address can interrupt SSH access. Validate plans and use an independent recovery path before applying network changes.
 
 The provider has been tested against one switch firmware. The implementation serializes SSH operations by hostname and port within a single provider process; it cannot coordinate separate Terraform processes or external CLI sessions.

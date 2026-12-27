@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -63,12 +64,24 @@ func TestDHCPExclusionResourceCRUD(t *testing.T) {
 }
 
 type dhcpExclusionFixture struct {
-	port           uint16
-	mu             sync.Mutex
-	exclusions     []string
-	serverOption82 bool
-	relayOption82  bool
-	dhcpServer     bool
+	port             uint16
+	mu               sync.Mutex
+	exclusions       []string
+	routes           []string
+	portModes        map[uint16]string
+	accessVLANs      map[uint16]uint16
+	trunkAllowed     map[uint16]string
+	adminDisabled    map[uint16]bool
+	portDescriptions map[uint16]string
+	activePort       uint16
+	ospfNetworks     map[string]string
+	activeOSPF       uint16
+	acls             map[string][]string
+	activeACL        string
+	aclBindings      map[uint16]string
+	serverOption82   bool
+	relayOption82    bool
+	dhcpServer       bool
 }
 
 func newDHCPExclusionFixture(t *testing.T) *dhcpExclusionFixture {
@@ -88,7 +101,7 @@ func newDHCPExclusionFixture(t *testing.T) *dhcpExclusionFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = listener.Close() })
-	fixture := &dhcpExclusionFixture{port: uint16(listener.Addr().(*net.TCPAddr).Port)}
+	fixture := &dhcpExclusionFixture{port: uint16(listener.Addr().(*net.TCPAddr).Port), portModes: make(map[uint16]string), accessVLANs: make(map[uint16]uint16), trunkAllowed: make(map[uint16]string), adminDisabled: make(map[uint16]bool), portDescriptions: make(map[uint16]string), ospfNetworks: make(map[string]string), acls: make(map[string][]string), aclBindings: make(map[uint16]string)}
 	go func() {
 		for {
 			conn, err := listener.Accept()
@@ -105,6 +118,67 @@ func (f *dhcpExclusionFixture) snapshot() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.exclusions...)
+}
+
+func (f *dhcpExclusionFixture) routeSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.routes...)
+}
+
+func (f *dhcpExclusionFixture) portMode(port uint16) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.portModes[port]
+}
+
+func (f *dhcpExclusionFixture) portAccessVLAN(port uint16) uint16 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if vlan := f.accessVLANs[port]; vlan != 0 {
+		return vlan
+	}
+	return 1
+}
+
+func (f *dhcpExclusionFixture) portTrunkAllowed(port uint16) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.trunkAllowed[port]
+}
+
+func (f *dhcpExclusionFixture) portIsAdminDisabled(port uint16) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.adminDisabled[port]
+}
+
+func (f *dhcpExclusionFixture) portDescription(port uint16) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.portDescriptions[port]
+}
+
+func (f *dhcpExclusionFixture) ospfSnapshot() map[string]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	result := make(map[string]string, len(f.ospfNetworks))
+	for key, area := range f.ospfNetworks {
+		result[key] = area
+	}
+	return result
+}
+
+func (f *dhcpExclusionFixture) aclSnapshot(name string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.acls[name]...)
+}
+
+func (f *dhcpExclusionFixture) aclBinding(port uint16) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.aclBindings[port]
 }
 
 func (f *dhcpExclusionFixture) relayOptionEnabled() bool {
@@ -157,6 +231,72 @@ func (f *dhcpExclusionFixture) execute(command string) string {
 		return ""
 	case command == "show running-config":
 		lines := append([]string{"!"}, f.exclusions...)
+		lines = append(lines, f.routes...)
+		for key, area := range f.ospfNetworks {
+			parts := strings.SplitN(key, "|", 2)
+			if len(parts) == 2 {
+				lines = append(lines, "router ospf "+parts[0], " network "+parts[1]+" area "+area, "!")
+			}
+		}
+		for port, mode := range f.portModes {
+			lines = append(lines, fmt.Sprintf("interface ethernet 1/0/%d", port), " switchport mode "+mode)
+			if vlan := f.accessVLANs[port]; vlan != 0 {
+				lines = append(lines, fmt.Sprintf(" switchport access vlan %d", vlan))
+			}
+			if vlan := f.trunkAllowed[port]; vlan != "" {
+				lines = append(lines, " switchport trunk allowed vlan "+vlan)
+			}
+			if f.adminDisabled[port] {
+				lines = append(lines, " shutdown")
+			}
+			if description := f.portDescriptions[port]; description != "" {
+				lines = append(lines, " description "+description)
+			}
+			if name := f.aclBindings[port]; name != "" {
+				lines = append(lines, " ip access-group "+name+" in")
+			}
+			lines = append(lines, "!")
+		}
+		for port, vlan := range f.accessVLANs {
+			if _, hasMode := f.portModes[port]; !hasMode {
+				lines = append(lines, fmt.Sprintf("interface ethernet 1/0/%d", port), fmt.Sprintf(" switchport access vlan %d", vlan))
+				if f.adminDisabled[port] {
+					lines = append(lines, " shutdown")
+				}
+				if description := f.portDescriptions[port]; description != "" {
+					lines = append(lines, " description "+description)
+				}
+				lines = append(lines, "!")
+			}
+		}
+		for port := range f.adminDisabled {
+			if f.adminDisabled[port] {
+				if _, hasMode := f.portModes[port]; !hasMode && f.accessVLANs[port] == 0 {
+					lines = append(lines, fmt.Sprintf("interface ethernet 1/0/%d", port), " shutdown")
+					if description := f.portDescriptions[port]; description != "" {
+						lines = append(lines, " description "+description)
+					}
+					lines = append(lines, "!")
+				}
+			}
+		}
+		for port, description := range f.portDescriptions {
+			if description != "" && f.portModes[port] == "" && f.accessVLANs[port] == 0 && !f.adminDisabled[port] {
+				lines = append(lines, fmt.Sprintf("interface ethernet 1/0/%d", port), " description "+description, "!")
+			}
+		}
+		for port, name := range f.aclBindings {
+			if _, hasMode := f.portModes[port]; !hasMode {
+				lines = append(lines, fmt.Sprintf("interface ethernet 1/0/%d", port), " ip access-group "+name+" in", "!")
+			}
+		}
+		for name, rules := range f.acls {
+			lines = append(lines, "ip access-list extended "+name)
+			for _, rule := range rules {
+				lines = append(lines, " "+rule)
+			}
+			lines = append(lines, "!")
+		}
 		if f.dhcpServer {
 			lines = append(lines, "service dhcp")
 		}
@@ -199,6 +339,122 @@ func (f *dhcpExclusionFixture) execute(command string) string {
 				break
 			}
 		}
+		return ""
+	case strings.HasPrefix(command, "ip route "):
+		for _, current := range f.routes {
+			if current == command {
+				return "% Duplicate route\n"
+			}
+		}
+		f.routes = append(f.routes, command)
+		return ""
+	case strings.HasPrefix(command, "no ip route "):
+		wanted := strings.TrimPrefix(command, "no ")
+		for i, current := range f.routes {
+			if current == wanted {
+				f.routes = append(f.routes[:i], f.routes[i+1:]...)
+				break
+			}
+		}
+		return ""
+	case strings.HasPrefix(command, "router ospf "):
+		process, err := strconv.ParseUint(strings.TrimPrefix(command, "router ospf "), 10, 16)
+		if err != nil || process == 0 {
+			return "% invalid OSPF process\n"
+		}
+		f.activeOSPF = uint16(process)
+		return ""
+	case strings.HasPrefix(command, "network ") && f.activeOSPF != 0:
+		parts := strings.Fields(strings.TrimPrefix(command, "network "))
+		if len(parts) != 3 || parts[1] != "area" {
+			return "% invalid OSPF network\n"
+		}
+		key := fmt.Sprintf("%d|%s", f.activeOSPF, parts[0])
+		f.ospfNetworks[key] = parts[2]
+		return ""
+	case strings.HasPrefix(command, "no network ") && f.activeOSPF != 0:
+		key := fmt.Sprintf("%d|%s", f.activeOSPF, strings.TrimPrefix(command, "no network "))
+		delete(f.ospfNetworks, key)
+		return ""
+	case strings.HasPrefix(command, "ip access-list extended "):
+		name := strings.TrimPrefix(command, "ip access-list extended ")
+		if _, exists := f.acls[name]; exists {
+			return "% duplicate ACL\n"
+		}
+		f.acls[name] = []string{}
+		f.activeACL = name
+		return ""
+	case strings.HasPrefix(command, "no ip access-list extended "):
+		name := strings.TrimPrefix(command, "no ip access-list extended ")
+		delete(f.acls, name)
+		return ""
+	case (command == "permit ip any any" || command == "deny ip any any") && f.activeACL != "":
+		f.acls[f.activeACL] = append(f.acls[f.activeACL], command)
+		return ""
+	case strings.HasPrefix(command, "interface ethernet 1/0/"):
+		port, err := strconv.ParseUint(strings.TrimPrefix(command, "interface ethernet 1/0/"), 10, 16)
+		if err != nil || port == 0 {
+			return "% invalid interface\n"
+		}
+		f.activePort = uint16(port)
+		return ""
+	case strings.HasPrefix(command, "ip access-group ") && strings.HasSuffix(command, " in"):
+		name := strings.TrimSuffix(strings.TrimPrefix(command, "ip access-group "), " in")
+		if _, exists := f.acls[name]; !exists {
+			return "% unknown ACL\n"
+		}
+		if current := f.aclBindings[f.activePort]; current != "" && current != name {
+			return "% interface already has ACL\n"
+		}
+		f.aclBindings[f.activePort] = name
+		return ""
+	case strings.HasPrefix(command, "no ip access-group ") && strings.HasSuffix(command, " in"):
+		name := strings.TrimSuffix(strings.TrimPrefix(command, "no ip access-group "), " in")
+		if f.aclBindings[f.activePort] == name {
+			delete(f.aclBindings, f.activePort)
+		}
+		return ""
+	case command == "no switchport mode":
+		delete(f.portModes, f.activePort)
+		return ""
+	case strings.HasPrefix(command, "switchport mode "):
+		mode := strings.TrimPrefix(command, "switchport mode ")
+		if mode != "access" && mode != "hybrid" && mode != "trunk" {
+			return "% invalid mode\n"
+		}
+		f.portModes[f.activePort] = mode
+		return ""
+	case strings.HasPrefix(command, "switchport trunk allowed vlan "):
+		vlan := strings.TrimPrefix(command, "switchport trunk allowed vlan ")
+		if _, err := strconv.ParseUint(vlan, 10, 16); err != nil {
+			return "% invalid trunk allowed VLAN\n"
+		}
+		f.trunkAllowed[f.activePort] = vlan
+		return ""
+	case command == "no switchport trunk allowed vlan":
+		delete(f.trunkAllowed, f.activePort)
+		return ""
+	case command == "shutdown":
+		f.adminDisabled[f.activePort] = true
+		return ""
+	case command == "no shutdown":
+		delete(f.adminDisabled, f.activePort)
+		return ""
+	case strings.HasPrefix(command, "description "):
+		f.portDescriptions[f.activePort] = strings.TrimPrefix(command, "description ")
+		return ""
+	case command == "no description":
+		delete(f.portDescriptions, f.activePort)
+		return ""
+	case strings.HasPrefix(command, "switchport access vlan "):
+		vlan, err := strconv.ParseUint(strings.TrimPrefix(command, "switchport access vlan "), 10, 16)
+		if err != nil || vlan < 1 || vlan > 4094 {
+			return "% invalid access VLAN\n"
+		}
+		f.accessVLANs[f.activePort] = uint16(vlan)
+		return ""
+	case command == "no switchport access vlan":
+		delete(f.accessVLANs, f.activePort)
 		return ""
 	default:
 		return "% unsupported command\n"

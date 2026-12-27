@@ -98,7 +98,7 @@ func (p *rtl930x) Actions(_ context.Context) []func() action.Action {
 }
 
 func (p *rtl930x) Resources(_ context.Context) []func() resource.Resource {
-	return []func() resource.Resource{NewVLANResource, NewVLANIPv4Resource, NewDHCPPoolResource, NewDHCPExclusionResource, NewDHCPRelayOptionResource, NewDHCPServerResource}
+	return []func() resource.Resource{NewVLANResource, NewVLANIPv4Resource, NewDHCPPoolResource, NewDHCPExclusionResource, NewDHCPRelayOptionResource, NewDHCPServerResource, NewStaticRouteResource, NewEthernetPortModeResource, NewEthernetPortAccessVLANResource, NewEthernetPortTrunkAllowedVLANResource, NewEthernetPortAdminStateResource, NewEthernetPortDescriptionResource, NewOSPFNetworkResource, NewACLIPv4AnyRuleResource, NewACLInboundBindingResource}
 }
 
 func (p *rtl930x) DataSources(_ context.Context) []func() datasource.DataSource {
