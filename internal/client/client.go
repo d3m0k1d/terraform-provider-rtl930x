@@ -72,12 +72,12 @@ func (c *Client) ConnectContext(ctx context.Context) (err error) {
 		return fmt.Errorf("connect: %w", err)
 	}
 	if err := conn.SetDeadline(time.Now().Add(c.config.Timeout)); err != nil {
-		conn.Close()
+		_ = conn.Close()
 		return fmt.Errorf("set connection deadline: %w", err)
 	}
 	sshConn, chans, reqs, err := ssh.NewClientConn(conn, net.JoinHostPort(c.config.Host, fmt.Sprintf("%d", c.config.Port)), config)
 	if err != nil {
-		conn.Close()
+		_ = conn.Close()
 		return fmt.Errorf("ssh handshake: %w", err)
 	}
 	client := ssh.NewClient(sshConn, chans, reqs)

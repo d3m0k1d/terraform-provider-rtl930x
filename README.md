@@ -4,7 +4,7 @@ Terraform provider for Realtek RTL930x-based switches with a Cisco-like CLI over
 
 ## Status
 
-The provider is under active development. VLAN and selected DHCP settings have been tested against one switch firmware. Global DHCP server activation is supported using the `service dhcp` running-config line; it has been tested only against a local SSH fixture, not applied by this provider to a real switch.
+The provider is under active development and exposes resources for VLAN, Ethernet, DHCP, routing, RIP, and ACL configuration. Each resource is intentionally limited to the exact forms documented in its reference; firmware support is not inferred from CLI syntax alone. Global DHCP server activation uses the `service dhcp` running-config line and has been tested only against a local SSH fixture, not applied by this provider to a real switch.
 
 ## Requirements
 
@@ -19,7 +19,7 @@ terraform {
   required_providers {
     rtl930x = {
       source  = "d3m0k1d/rtl930x"
-      version = "~> 0.0"
+      version = "~> 0.2.1"
     }
   }
 }
@@ -90,6 +90,19 @@ resource "rtl930x_ospf_network" "users" {
 
 This manages one `network ... area ...` statement in an OSPF process. Area accepts a decimal 32-bit ID or dotted IPv4 form. Removing the statement does not remove its process. It does not configure router ID, neighbors, timers, redistribution, authentication, or interface-level OSPF settings. Import format is `PROCESS_ID|NETWORK|AREA`; see [the resource reference](docs/resources/ospf_network.md).
 
+## RIP process and network statements
+
+```hcl
+resource "rtl930x_rip_process" "global" {}
+
+resource "rtl930x_rip_network" "test_net" {
+  prefix     = "192.0.2.0/24"
+  depends_on = [rtl930x_rip_process.global]
+}
+```
+
+The process resource manages the global `router rip` lifecycle. `rtl930x_rip_network` manages canonical IPv4 prefixes; the separate `rtl930x_rip_network_interface` resource manages only the lifecycle-tested `Vlan1` statement (firmware readback `network Vlan1`). Neighbor, passive-interface, interface-version, and interface-option resources also manage only exact tested forms. Interface versions support send `1`, `1-compatible`, or `2` and receive `1` or `2` on `Vlan1`; interface options cover packet-disabled, split-horizon-disabled, Cisco-compatible authentication, MD5/text mode selectors, the separately managed sensitive Vlan1 authentication string, key-chain binding with an empty key ID (not proof of working key authentication), and aggregate `/23`, `/24`, `/25`, `/26`, or `/30` forms. Default metric is 1–16, global explicit version 1, the tested three-value basic timers, RIP UDP receive buffer size 8192–2147483647 bytes, maximum-prefix with either firmware-default or explicit warning percentage, process-wide and source-prefix RIP distance (1–255; ACL-qualified form unsupported), and `default-information originate` are supported. Redistribution resources support `connected`, `static`, `bgp`, `kernel`, `isis`, and OSPF process IDs; all six supported redistribution sources also support tested metrics from 0–16. Firmware removes metric-bearing forms using a source-level inverse, so each resource must be the sole owner of its source. Route-map options are unsupported. These redistribution forms have exact readback/inverse evidence but can advertise routes when RIP is enabled on interfaces; review the impact before applying. A neighbor can cause RIP updates to be sent to that peer. Global version 2 is the firmware default and is not explicitly rendered. Keep dependencies so process-scoped RIP resources are removed before the process. Review broad prefixes such as `0.0.0.0/0` and metric effects before applying. Process-level RIP distribute-list references can point to externally managed ACLs or prefix lists in or out, and offset-list resources manage process-level in/out metric offsets 0–16 for external ACLs; referenced lists are not created or inspected, and interface-scoped forms are not managed. See the [prefix-list reference](docs/resources/rip_distribute_prefix_list.md). The separate [prefix-list entry resource](docs/resources/rip_prefix_list_entry.md) manages one exact entry per dedicated name: for `192.0.2.0/24`, permit or deny; permit `ge` 25–32 or `le` 24–28 or 32; deny `ge 25` or `le 28`; or combined permit `ge 25 le 28`. Firmware assigns sequence 5; plain permit entries also support sequences 10 and 20. Other prefixes, qualifier values, combined modifiers, deny modifiers, and explicit sequence numbers are unsupported. A key resource can manage an empty identifier in a dedicated chain, but it does not set a key string or secret and does not enable authentication; the firmware rejects key-string configuration. Other passive interfaces, positive packet-enable state, other aggregate prefix lengths, and route-map redistribution options are not managed. See the [process](docs/resources/rip_process.md), [network](docs/resources/rip_network.md), [network interface](docs/resources/rip_network_interface.md), [neighbor](docs/resources/rip_neighbor.md), [passive interface](docs/resources/rip_passive_interface.md), [interface version](docs/resources/rip_interface_version.md), [interface options](docs/resources/rip_interface_option.md), [distribute-list](docs/resources/rip_distribute_list.md), [connected redistribution](docs/resources/rip_redistribute_connected.md), [static redistribution](docs/resources/rip_redistribute_static.md), [source redistribution](docs/resources/rip_redistribution.md), [default metric](docs/resources/rip_default_metric.md), and [version](docs/resources/rip_version.md) references.
+
 ## Extended ACL wildcard IPv4 rule
 
 ```hcl
@@ -99,7 +112,7 @@ resource "rtl930x_acl_ipv4_any_rule" "example" {
 }
 ```
 
-This manages a named extended ACL containing exactly `permit ip any any` or `deny ip any any`. It does not bind the ACL to an interface and refuses to take over an existing ACL or delete one that has extra rules or an interface binding. An any-to-any rule applies to all IPv4 traffic if bound elsewhere; use care. Import format is `NAME|ACTION`. General ACL matching, sequence numbers and interface binding are not supported; see [the resource reference](docs/resources/acl_ipv4_any_rule.md).
+This manages a named extended ACL containing exactly `permit ip any any` or `deny ip any any`; both actions have live-tested readback and cleanup. It does not bind the ACL to an interface and refuses to take over an existing ACL or delete one that has extra rules or an interface binding. An any-to-any rule applies to all IPv4 traffic if bound elsewhere; use care. Import format is `NAME|ACTION`. General ACL matching, sequence numbers and outbound binding are not supported; see [the resource reference](docs/resources/acl_ipv4_any_rule.md).
 
 ## Inbound ACL binding
 
@@ -111,6 +124,18 @@ resource "rtl930x_acl_inbound_binding" "port5" {
 ```
 
 This binds an existing named ACL inbound on one Ethernet port; it does not create ACL rules. Only inbound (`in`) bindings are supported. Import format is `PORT|ACL_NAME`. Review the ACL before binding because it can affect traffic on that port. See [the resource reference](docs/resources/acl_inbound_binding.md).
+
+## IPv4 prefix ACL rule
+
+`rtl930x_acl_ipv4_prefix_rule` manages exactly one unbound `permit ip` rule between two canonical IPv4 `/24` prefixes. For example, `192.0.2.0/24` to `198.51.100.0/24`. It refuses to take over an existing ACL or delete an ACL whose rule/binding has drifted. Other prefix lengths, deny rules, sequence numbers and outbound bindings are not supported. See [the resource reference](docs/resources/acl_ipv4_prefix_rule.md).
+
+## TCP destination-port ACL rule
+
+`rtl930x_acl_ipv4_tcp_destination_port_rule` manages one unbound ACL rule permitting TCP from a canonical IPv4 `/24` source to any destination on one numeric destination port. Ports `0`, `80`, `443`, and `65535` were live-tested with exact readback, inverse, and temporary ACL cleanup. Create will not take over an existing ACL; import adopts only an exact matching, unbound rule (`NAME|SOURCE_PREFIX|DESTINATION_PORT`). Port ranges, other source/destination forms, protocols, flags, sequence numbers, and outbound bindings are not managed. See [the resource reference](docs/resources/acl_ipv4_tcp_destination_port_rule.md).
+
+## IPv4 `/25` source ACL rule
+
+`rtl930x_acl_ipv4_any_destination25_rule` manages one unbound ACL rule permitting traffic from a canonical IPv4 `/25` source to any destination. The exact rule, readback, inverse, and temporary ACL cleanup were tested. Other masks, destination expressions, actions, protocols, sequence numbers, and bindings are not supported. See [the resource reference](docs/resources/acl_ipv4_any_destination25_rule.md).
 
 ## Ethernet port mode
 
@@ -143,7 +168,7 @@ resource "rtl930x_ethernet_port_trunk_allowed_vlan" "port5" {
 }
 ```
 
-This resource restricts a port already in trunk mode to exactly one numeric VLAN ID. Destroy restores the switch default allowed list (all VLANs) without changing the trunk mode. Import format is `PORT|VLAN`. The singleton VLAN 2 form and exact inverse were tested on disconnected port 5. Ranges, comma-separated lists, and the CLI `add`, `remove`, `all`, `except`, and `none` forms are not managed. See [the resource reference](docs/resources/ethernet_port_trunk_allowed_vlan.md).
+This resource restricts a port already in trunk mode to exactly one numeric VLAN ID. Destroy restores the switch default allowed list (all VLANs) without changing trunk mode. Import format is `PORT|VLAN`. A separate [`rtl930x_ethernet_port_trunk_allowed_vlan_range`](docs/resources/ethernet_port_trunk_allowed_vlan_range.md) resource manages one inclusive numeric range such as `2-4`; this range and its exact inverse were live-tested on disconnected port 5. Comma-separated lists and the CLI `add`, `remove`, `all`, `except`, and `none` forms are not managed.
 
 ## Ethernet port administrative state
 

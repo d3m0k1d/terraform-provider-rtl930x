@@ -7,7 +7,7 @@ description: |-
 
 # Resource: rtl930x_acl_ipv4_any_rule
 
-Manages a named extended ACL containing exactly one IPv4 wildcard rule: `permit ip any any` or `deny ip any any`. The resource deliberately does not bind the ACL to an interface. A wildcard permit or deny can affect all IPv4 traffic if another configuration binds this ACL; do not bind it without reviewing the policy and traffic impact.
+Manages a named extended ACL containing exactly one IPv4 wildcard rule: `permit ip any any` or `deny ip any any`. Both actions were live-tested as unbound ACLs, including readback and removal. The resource deliberately does not bind the ACL to an interface. A wildcard permit or deny can affect all IPv4 traffic if another configuration binds this ACL; do not bind it without reviewing the policy and traffic impact.
 
 ## Example Usage
 
@@ -22,6 +22,8 @@ resource "rtl930x_acl_ipv4_any_rule" "example" {
 
 - `name` (Required, String) Extended ACL name (1–64 ASCII letters, digits, underscores, or hyphens). The resource refuses to take over an existing ACL.
 - `action` (Required, String) Either `permit` or `deny`. Changes replace the resource.
+
+This is intentionally not a general ACL policy resource. Protocol-specific matches, source/destination prefixes, ports, sequence numbers, time ranges, and outbound bindings are not managed.
 
 ## Import
 

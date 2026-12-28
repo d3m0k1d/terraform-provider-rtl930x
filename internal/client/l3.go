@@ -27,10 +27,277 @@ type OSPFNetwork struct {
 	Area      string
 }
 
+// RIPNetworkStatement describes one IPv4 prefix enabled for RIP updates.
+type RIPNetworkStatement struct {
+	Prefix string
+}
+
+// Validate checks that the RIP network is a canonical IPv4 prefix.
+func (n RIPNetworkStatement) Validate() error {
+	prefix, err := netip.ParsePrefix(n.Prefix)
+	if err != nil || !prefix.Addr().Is4() || prefix != prefix.Masked() {
+		return fmt.Errorf("RIP network must be a canonical IPv4 prefix")
+	}
+	return nil
+}
+
+// Command returns the firmware-confirmed RIP network statement.
+func (n RIPNetworkStatement) Command() string {
+	return "network " + n.Prefix
+}
+
 // ACLIPv4AnyRule describes one unbound extended ACL rule matching all IPv4 traffic.
 type ACLIPv4AnyRule struct {
 	Name   string
 	Action string
+}
+
+// ACLIPv4PrefixRule describes one permit rule between two IPv4 /24 networks.
+type ACLIPv4PrefixRule struct {
+	Name        string
+	Source      string
+	Destination string
+}
+
+// ACLIPv4TCPDestinationPortRule describes one permit rule from an IPv4 /24
+// source to any destination on one TCP destination port.
+type ACLIPv4TCPDestinationPortRule struct {
+	Name            string
+	Source          string
+	DestinationPort int
+}
+
+// Validate checks a canonical IPv4 /24 source and the firmware's single-port range.
+func (r ACLIPv4TCPDestinationPortRule) Validate() error {
+	if !aclNamePattern.MatchString(r.Name) {
+		return fmt.Errorf("invalid extended ACL name")
+	}
+	prefix, err := netip.ParsePrefix(r.Source)
+	if err != nil || !prefix.Addr().Is4() || prefix.Bits() != 24 || prefix != prefix.Masked() {
+		return fmt.Errorf("TCP destination-port rule source must be a canonical IPv4 /24 prefix")
+	}
+	if r.DestinationPort < 0 || r.DestinationPort > 65535 {
+		return fmt.Errorf("TCP destination port must be between 0 and 65535")
+	}
+	return nil
+}
+
+// Command returns the exact single-destination-port ACL command.
+func (r ACLIPv4TCPDestinationPortRule) Command() string {
+	return fmt.Sprintf("permit tcp %s 255.255.255.0 any-destination d-port %d", strings.TrimSuffix(r.Source, "/24"), r.DestinationPort)
+}
+
+// Validate checks the confirmed extended ACL source-to-destination /24 form.
+func (r ACLIPv4PrefixRule) Validate() error {
+	if !aclNamePattern.MatchString(r.Name) {
+		return fmt.Errorf("invalid extended ACL name")
+	}
+	for label, value := range map[string]string{"source": r.Source, "destination": r.Destination} {
+		prefix, err := netip.ParsePrefix(value)
+		if err != nil || !prefix.Addr().Is4() || prefix.Bits() != 24 || prefix != prefix.Masked() {
+			return fmt.Errorf("ACL %s must be a canonical IPv4 /24 network", label)
+		}
+	}
+	return nil
+}
+
+func (r ACLIPv4PrefixRule) command() string {
+	source := strings.TrimSuffix(r.Source, "/24")
+	destination := strings.TrimSuffix(r.Destination, "/24")
+	return fmt.Sprintf("permit ip %s 255.255.255.0 %s 255.255.255.0", source, destination)
+}
+
+// Command returns the firmware CLI command for the confirmed /24 permit rule.
+func (r ACLIPv4PrefixRule) Command() string { return r.command() }
+
+// ACLIPv4PrefixRuleState reports whether a named ACL contains only the requested prefix rule.
+func (s *Switch) ACLIPv4PrefixRuleState(name string) (string, bool, bool, error) {
+	probe := ACLIPv4PrefixRule{Name: name, Source: "192.0.2.0/24", Destination: "198.51.100.0/24"}
+	if err := probe.Validate(); err != nil {
+		return "", false, false, err
+	}
+	config, err := s.Execute("show running-config")
+	if err != nil {
+		return "", false, false, fmt.Errorf("read running configuration: %w", err)
+	}
+	section := false
+	exists := false
+	safe := true
+	var rule string
+	for _, line := range strings.Split(config, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "ip access-list ") {
+			section = trimmed == "ip access-list extended "+name
+			if section {
+				exists = true
+			}
+			continue
+		}
+		if section && (trimmed == "!" || trimmed == "end" || trimmed == "exit") {
+			section = false
+			continue
+		}
+		if section && trimmed != "" {
+			if rule != "" {
+				safe = false
+				continue
+			}
+			rule = trimmed
+		}
+	}
+	return rule, exists, safe, nil
+}
+
+// SetACLIPv4PrefixRule creates or removes an isolated extended ACL with one confirmed /24 permit rule.
+func (s *Switch) SetACLIPv4PrefixRule(rule ACLIPv4PrefixRule, present bool) error {
+	if err := rule.Validate(); err != nil {
+		return err
+	}
+	current, exists, safe, err := s.ACLIPv4PrefixRuleState(rule.Name)
+	if err != nil {
+		return err
+	}
+	if present {
+		if exists {
+			return fmt.Errorf("extended ACL %q already exists; refusing to alter an existing ACL", rule.Name)
+		}
+		bound, err := s.ACLBound(rule.Name)
+		if err != nil {
+			return err
+		}
+		if bound {
+			return fmt.Errorf("extended ACL name %q is already referenced by an interface", rule.Name)
+		}
+		if err := s.client.Configure("config", "ip access-list extended "+rule.Name, rule.command(), "end"); err != nil {
+			return fmt.Errorf("set IPv4 prefix ACL rule: %w", err)
+		}
+	} else {
+		if !exists {
+			return nil
+		}
+		if !safe || current != rule.command() {
+			return fmt.Errorf("extended ACL %q is no longer the isolated managed prefix rule", rule.Name)
+		}
+		bound, err := s.ACLBound(rule.Name)
+		if err != nil {
+			return err
+		}
+		if bound {
+			return fmt.Errorf("extended ACL %q is still bound to an interface; refusing to delete it", rule.Name)
+		}
+		if err := s.client.Configure("config", "ip access-list extended "+rule.Name, "no "+rule.command(), "end"); err != nil {
+			return fmt.Errorf("remove IPv4 prefix ACL rule: %w", err)
+		}
+		actual, exists, safe, err := s.ACLIPv4PrefixRuleState(rule.Name)
+		if err != nil || !exists || !safe || actual != "" {
+			return fmt.Errorf("verify empty IPv4 prefix ACL before deletion (rule=%q exists=%t safe=%t err=%v)", actual, exists, safe, err)
+		}
+		if err := s.client.Configure("config", "no ip access-list extended "+rule.Name, "end"); err != nil {
+			return fmt.Errorf("remove empty IPv4 prefix ACL: %w", err)
+		}
+	}
+	actual, exists, safe, err := s.ACLIPv4PrefixRuleState(rule.Name)
+	if err != nil {
+		return fmt.Errorf("verify IPv4 prefix ACL rule: %w", err)
+	}
+	if present && (!exists || !safe || actual != rule.command()) || !present && exists {
+		return fmt.Errorf("IPv4 prefix ACL rule state differs after configuration")
+	}
+	return nil
+}
+
+// ACLIPv4TCPDestinationPortRuleState reports the sole ACL entry and whether it is safe to manage.
+func (s *Switch) ACLIPv4TCPDestinationPortRuleState(name string) (string, bool, bool, error) {
+	probe := ACLIPv4TCPDestinationPortRule{Name: name, Source: "192.0.2.0/24", DestinationPort: 443}
+	if err := probe.Validate(); err != nil {
+		return "", false, false, err
+	}
+	config, err := s.Execute("show running-config")
+	if err != nil {
+		return "", false, false, fmt.Errorf("read running configuration: %w", err)
+	}
+	section := false
+	exists := false
+	safe := true
+	entry := ""
+	for _, line := range strings.Split(config, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "ip access-list ") {
+			section = trimmed == "ip access-list extended "+name
+			if section {
+				exists = true
+			}
+			continue
+		}
+		if section && (trimmed == "!" || trimmed == "end" || trimmed == "exit") {
+			section = false
+			continue
+		}
+		if section && trimmed != "" {
+			if entry != "" {
+				safe = false
+				continue
+			}
+			entry = trimmed
+		}
+	}
+	return entry, exists, safe, nil
+}
+
+// SetACLIPv4TCPDestinationPortRule manages one isolated TCP single-port ACL rule.
+func (s *Switch) SetACLIPv4TCPDestinationPortRule(rule ACLIPv4TCPDestinationPortRule, present bool) error {
+	if err := rule.Validate(); err != nil {
+		return err
+	}
+	current, exists, safe, err := s.ACLIPv4TCPDestinationPortRuleState(rule.Name)
+	if err != nil {
+		return err
+	}
+	if present {
+		if exists {
+			return fmt.Errorf("extended ACL %q already exists", rule.Name)
+		}
+		bound, err := s.ACLBound(rule.Name)
+		if err != nil {
+			return err
+		}
+		if bound {
+			return fmt.Errorf("extended ACL name %q is already bound", rule.Name)
+		}
+		if err := s.client.Configure("config", "ip access-list extended "+rule.Name, rule.Command(), "end"); err != nil {
+			return fmt.Errorf("create TCP destination-port %d ACL rule: %w", rule.DestinationPort, err)
+		}
+		actual, exists, safe, err := s.ACLIPv4TCPDestinationPortRuleState(rule.Name)
+		if err != nil || !exists || !safe || actual != rule.Command() {
+			return fmt.Errorf("verify TCP destination-port %d ACL rule (entry=%q, exists=%t, safe=%t, err=%v)", rule.DestinationPort, actual, exists, safe, err)
+		}
+		return nil
+	}
+	if !exists || !safe || current != rule.Command() {
+		return fmt.Errorf("TCP destination-port %d ACL rule state differs from requested state", rule.DestinationPort)
+	}
+	bound, err := s.ACLBound(rule.Name)
+	if err != nil {
+		return err
+	}
+	if bound {
+		return fmt.Errorf("refusing to delete bound extended ACL %q", rule.Name)
+	}
+	if err := s.client.Configure("config", "ip access-list extended "+rule.Name, "no "+rule.Command(), "end"); err != nil {
+		return fmt.Errorf("remove TCP destination-port %d ACL rule: %w", rule.DestinationPort, err)
+	}
+	entry, exists, safe, err := s.ACLIPv4TCPDestinationPortRuleState(rule.Name)
+	if err != nil || !exists || !safe || entry != "" {
+		return fmt.Errorf("verify empty TCP destination-port %d ACL (entry=%q, exists=%t, safe=%t, err=%v)", rule.DestinationPort, entry, exists, safe, err)
+	}
+	if err := s.client.Configure("config", "no ip access-list extended "+rule.Name, "end"); err != nil {
+		return fmt.Errorf("delete empty TCP destination-port %d ACL: %w", rule.DestinationPort, err)
+	}
+	_, exists, _, err = s.ACLIPv4TCPDestinationPortRuleState(rule.Name)
+	if err != nil || exists {
+		return fmt.Errorf("verify TCP destination-port %d ACL deletion (exists=%t, err=%v)", rule.DestinationPort, exists, err)
+	}
+	return nil
 }
 
 // Validate checks an extended ACL name and a supported wildcard rule action.
@@ -153,7 +420,7 @@ func (s *Switch) SetACLBinding(port uint16, name string, present bool) error {
 		return err
 	}
 	if current && currentBinding != name {
-		return fmt.Errorf("Ethernet port %d already has inbound ACL %q bound", port, currentBinding)
+		return fmt.Errorf("ethernet port %d already has inbound ACL %q bound", port, currentBinding)
 	}
 	if current != present {
 		command := "ip access-group " + name + " in"
@@ -420,6 +687,167 @@ func (s *Switch) OSPFProcessExists(id uint16) (bool, error) {
 	return s.configHasExactLine(fmt.Sprintf("router ospf %d", id))
 }
 
+// RIPProcessState reports whether the global RIP process exists and is empty.
+// The provider manages only the process toggle; it refuses to take over or
+// remove a process containing other RIP settings.
+func (s *Switch) RIPProcessState() (bool, bool, error) {
+	config, err := s.Execute("show running-config")
+	if err != nil {
+		return false, false, fmt.Errorf("read running configuration: %w", err)
+	}
+	exists, empty := parseRIPProcessConfig(config)
+	return exists, empty, nil
+}
+
+// RIPNetworkState reports whether an exact prefix statement exists in RIP.
+func (s *Switch) RIPNetworkState(prefix string) (bool, bool, error) {
+	network := RIPNetworkStatement{Prefix: prefix}
+	if err := network.Validate(); err != nil {
+		return false, false, err
+	}
+	config, err := s.Execute("show running-config")
+	if err != nil {
+		return false, false, fmt.Errorf("read running configuration: %w", err)
+	}
+	exists, statement, err := parseRIPNetworkConfig(config, network.Command())
+	return exists, statement, err
+}
+
+// SetRIPNetwork creates or removes one exact prefix statement in an existing RIP process.
+func (s *Switch) SetRIPNetwork(network RIPNetworkStatement, present bool) error {
+	if err := network.Validate(); err != nil {
+		return err
+	}
+	processExists, _, err := s.RIPProcessState()
+	if err != nil {
+		return err
+	}
+	if !processExists {
+		return fmt.Errorf("RIP process does not exist; create it before managing network statements")
+	}
+
+	exists, statement, err := s.RIPNetworkState(network.Prefix)
+	if err != nil {
+		return err
+	}
+	if present && exists && statement {
+		return fmt.Errorf("RIP network %q already exists", network.Prefix)
+	}
+	if !present && (!exists || !statement) {
+		return nil
+	}
+
+	command := network.Command()
+	if !present {
+		command = "no " + command
+	}
+	if err := s.client.Configure("config", "router rip", command, "end"); err != nil {
+		return fmt.Errorf("set RIP network statement: %w", err)
+	}
+
+	if _, _, err := s.RIPProcessState(); err != nil {
+		return fmt.Errorf("verify RIP process after network change: %w", err)
+	}
+	actualProcess, actualStatement, err := s.RIPNetworkState(network.Prefix)
+	if err != nil {
+		return fmt.Errorf("verify RIP network statement: %w", err)
+	}
+	if !actualProcess || actualStatement != present {
+		return fmt.Errorf("RIP network state differs after configuration")
+	}
+	return nil
+}
+
+func parseRIPNetworkConfig(config, wanted string) (processExists, statementExists bool, err error) {
+	inRIP := false
+	for _, line := range strings.Split(config, "\n") {
+		trimmed := strings.TrimSpace(line)
+		lower := strings.ToLower(trimmed)
+		if strings.HasPrefix(lower, "router ") {
+			inRIP = lower == "router rip"
+			processExists = processExists || inRIP
+			continue
+		}
+		if !inRIP || trimmed == "" {
+			continue
+		}
+		if trimmed == "!" || lower == "end" {
+			inRIP = false
+			continue
+		}
+		if trimmed == wanted {
+			if statementExists {
+				return processExists, false, fmt.Errorf("duplicate RIP network statement %q", wanted)
+			}
+			statementExists = true
+		}
+	}
+	return processExists, statementExists, nil
+}
+
+func parseRIPProcessConfig(config string) (exists bool, empty bool) {
+	inRIP := false
+	for _, line := range strings.Split(config, "\n") {
+		trimmed := strings.TrimSpace(line)
+		lower := strings.ToLower(trimmed)
+		if strings.HasPrefix(lower, "router ") {
+			inRIP = lower == "router rip"
+			if inRIP {
+				if !exists {
+					exists = true
+					empty = true
+				}
+			}
+			continue
+		}
+		if !inRIP || trimmed == "" {
+			continue
+		}
+		if trimmed == "!" || lower == "end" {
+			inRIP = false
+			continue
+		}
+		empty = false
+	}
+	return exists, empty
+}
+
+// SetRIPProcess creates or removes an empty global RIP process and verifies the result.
+func (s *Switch) SetRIPProcess(present bool) error {
+	exists, empty, err := s.RIPProcessState()
+	if err != nil {
+		return err
+	}
+	if present {
+		if exists {
+			return fmt.Errorf("RIP process already exists")
+		}
+	} else {
+		if !exists {
+			return nil
+		}
+		if !empty {
+			return fmt.Errorf("refusing to remove RIP process with additional configuration")
+		}
+	}
+
+	command := "router rip"
+	if !present {
+		command = "no router rip"
+	}
+	if err := s.client.Configure("config", command, "end"); err != nil {
+		return fmt.Errorf("set RIP process: %w", err)
+	}
+	actual, actualEmpty, err := s.RIPProcessState()
+	if err != nil {
+		return fmt.Errorf("verify RIP process: %w", err)
+	}
+	if actual != present || (present && !actualEmpty) {
+		return fmt.Errorf("RIP process state differs after configuration")
+	}
+	return nil
+}
+
 // SetOSPFProcess creates or removes an empty OSPF process.
 func (s *Switch) SetOSPFProcess(id uint16, present bool) error {
 	if id == 0 {
@@ -539,7 +967,7 @@ func (s *Switch) SetEthernetPortMode(port uint16, mode string) error {
 		return fmt.Errorf("verify Ethernet port mode: %w", err)
 	}
 	if actual != mode {
-		return fmt.Errorf("Ethernet port mode differs after configuration: got %q, want %q", actual, mode)
+		return fmt.Errorf("ethernet port mode differs after configuration: got %q, want %q", actual, mode)
 	}
 	return nil
 }
@@ -585,7 +1013,7 @@ func (s *Switch) SetEthernetPortAccessVLAN(port, vlan uint16) error {
 		return fmt.Errorf("verify Ethernet port access VLAN: %w", err)
 	}
 	if actual != vlan {
-		return fmt.Errorf("Ethernet port access VLAN differs after configuration: got %d, want %d", actual, vlan)
+		return fmt.Errorf("ethernet port access VLAN differs after configuration: got %d, want %d", actual, vlan)
 	}
 	return nil
 }
@@ -603,7 +1031,7 @@ func (s *Switch) ClearEthernetPortAccessVLAN(port uint16) error {
 		return fmt.Errorf("verify cleared Ethernet port access VLAN: %w", err)
 	}
 	if actual != 1 {
-		return fmt.Errorf("Ethernet port access VLAN did not return to default: got %d", actual)
+		return fmt.Errorf("ethernet port access VLAN did not return to default: got %d", actual)
 	}
 	return nil
 }
@@ -651,7 +1079,7 @@ func (s *Switch) SetEthernetPortTrunkAllowedVLAN(port, vlan uint16, present bool
 		return fmt.Errorf("read Ethernet port mode: %w", err)
 	}
 	if mode != "trunk" {
-		return fmt.Errorf("Ethernet port %d must be in trunk mode", port)
+		return fmt.Errorf("ethernet port %d must be in trunk mode", port)
 	}
 	command := "no switchport trunk allowed vlan"
 	if present {
@@ -665,10 +1093,40 @@ func (s *Switch) SetEthernetPortTrunkAllowedVLAN(port, vlan uint16, present bool
 		return fmt.Errorf("verify Ethernet port trunk allowed VLAN: %w", err)
 	}
 	if present && (!explicit || actual != strconv.FormatUint(uint64(vlan), 10)) {
-		return fmt.Errorf("Ethernet port trunk allowed VLAN differs after configuration: got %q", actual)
+		return fmt.Errorf("ethernet port trunk allowed VLAN differs after configuration: got %q", actual)
 	}
 	if !present && (explicit || actual != "all") {
-		return fmt.Errorf("Ethernet port trunk allowed VLAN did not return to default: got %q", actual)
+		return fmt.Errorf("ethernet port trunk allowed VLAN did not return to default: got %q", actual)
+	}
+	return nil
+}
+
+// SetEthernetPortTrunkAllowedVLANRange manages one inclusive numeric VLAN range.
+func (s *Switch) SetEthernetPortTrunkAllowedVLANRange(port, start, end uint16, present bool) error {
+	if port == 0 || start < 1 || end > 4094 || start >= end {
+		return fmt.Errorf("invalid Ethernet port or trunk VLAN range")
+	}
+	mode, err := s.EthernetPortMode(port)
+	if err != nil {
+		return fmt.Errorf("read Ethernet port mode: %w", err)
+	}
+	if mode != "trunk" {
+		return fmt.Errorf("ethernet port %d must be in trunk mode", port)
+	}
+	token := fmt.Sprintf("%d-%d", start, end)
+	command := "no switchport trunk allowed vlan"
+	if present {
+		command = "switchport trunk allowed vlan " + token
+	}
+	if err := s.client.Configure("config", fmt.Sprintf("interface ethernet 1/0/%d", port), command, "end"); err != nil {
+		return fmt.Errorf("set Ethernet port trunk VLAN range: %w", err)
+	}
+	actual, explicit, err := s.EthernetPortTrunkAllowedVLAN(port)
+	if err != nil {
+		return fmt.Errorf("verify Ethernet port trunk VLAN range: %w", err)
+	}
+	if (present && (!explicit || actual != token)) || (!present && (explicit || actual != "all")) {
+		return fmt.Errorf("ethernet port trunk VLAN range state differs after configuration")
 	}
 	return nil
 }
@@ -711,7 +1169,7 @@ func (s *Switch) SetEthernetPortAdminEnabled(port uint16, enabled bool) error {
 		return fmt.Errorf("verify Ethernet port administrative state: %w", err)
 	}
 	if actual != enabled {
-		return fmt.Errorf("Ethernet port administrative state differs after configuration")
+		return fmt.Errorf("ethernet port administrative state differs after configuration")
 	}
 	return nil
 }
@@ -757,7 +1215,7 @@ func (s *Switch) SetEthernetPortDescription(port uint16, description string) err
 		return fmt.Errorf("verify Ethernet port description: %w", err)
 	}
 	if actual != description {
-		return fmt.Errorf("Ethernet port description differs after configuration")
+		return fmt.Errorf("ethernet port description differs after configuration")
 	}
 	return nil
 }
