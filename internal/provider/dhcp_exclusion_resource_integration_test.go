@@ -78,6 +78,10 @@ type dhcpExclusionFixture struct {
 	ospfNetworks                   map[string]string
 	activeOSPF                     uint16
 	ripProcess                     bool
+	radiusAuthenticationHosts      []string
+	radiusServerTimeout            *int
+	radiusServerRetransmit         *int
+	radiusServerDeadTime           *int
 	ripNetworks                    []string
 	ripRoutes                      []string
 	ripNeighbors                   []string
@@ -249,6 +253,39 @@ func (f *dhcpExclusionFixture) ripNetworkSnapshot() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.ripNetworks...)
+}
+
+func (f *dhcpExclusionFixture) radiusAuthenticationHostSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.radiusAuthenticationHosts...)
+}
+
+func (f *dhcpExclusionFixture) radiusServerTimeoutSnapshot() (int, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.radiusServerTimeout == nil {
+		return 0, false
+	}
+	return *f.radiusServerTimeout, true
+}
+
+func (f *dhcpExclusionFixture) radiusServerRetransmitSnapshot() (int, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.radiusServerRetransmit == nil {
+		return 0, false
+	}
+	return *f.radiusServerRetransmit, true
+}
+
+func (f *dhcpExclusionFixture) radiusServerDeadTimeSnapshot() (int, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.radiusServerDeadTime == nil {
+		return 0, false
+	}
+	return *f.radiusServerDeadTime, true
 }
 
 func (f *dhcpExclusionFixture) ripRouteSnapshot() []string {
@@ -465,6 +502,18 @@ func (f *dhcpExclusionFixture) execute(command string) string {
 	case command == "show running-config":
 		lines := append([]string{"!"}, f.exclusions...)
 		lines = append(lines, f.routes...)
+		for _, host := range f.radiusAuthenticationHosts {
+			lines = append(lines, host)
+		}
+		if f.radiusServerTimeout != nil {
+			lines = append(lines, fmt.Sprintf("radius-server timeout %d", *f.radiusServerTimeout))
+		}
+		if f.radiusServerRetransmit != nil {
+			lines = append(lines, fmt.Sprintf("radius-server retransmit %d", *f.radiusServerRetransmit))
+		}
+		if f.radiusServerDeadTime != nil {
+			lines = append(lines, fmt.Sprintf("radius-server dead-time %d", *f.radiusServerDeadTime))
+		}
 		for _, entry := range f.prefixListEntries {
 			lines = append(lines, entry)
 		}
@@ -907,6 +956,59 @@ func (f *dhcpExclusionFixture) execute(command string) string {
 		f.ripDistributePrefixLists = nil
 		f.ripOffsetLists = nil
 		f.activeRIP = false
+		return ""
+	case command == "radius-server retransmit 2":
+		if f.radiusServerRetransmit != nil {
+			return "% Duplicate RADIUS server retransmit\n"
+		}
+		retransmit := 2
+		f.radiusServerRetransmit = &retransmit
+		return ""
+	case command == "no radius-server retransmit":
+		if f.radiusServerRetransmit == nil {
+			return "% RADIUS server retransmit is not configured\n"
+		}
+		f.radiusServerRetransmit = nil
+		return ""
+	case command == "radius-server dead-time 1":
+		if f.radiusServerDeadTime != nil {
+			return "% Duplicate RADIUS server dead-time\n"
+		}
+		minutes := 1
+		f.radiusServerDeadTime = &minutes
+		return ""
+	case command == "no radius-server dead-time":
+		if f.radiusServerDeadTime == nil {
+			return "% RADIUS server dead-time is not configured\n"
+		}
+		f.radiusServerDeadTime = nil
+		return ""
+	case command == "radius-server timeout 2":
+		if f.radiusServerTimeout != nil {
+			return "% Duplicate RADIUS server timeout\n"
+		}
+		value := 2
+		f.radiusServerTimeout = &value
+		return ""
+	case command == "no radius-server timeout":
+		f.radiusServerTimeout = nil
+		return ""
+	case strings.HasPrefix(command, "radius-server authentication host "):
+		for _, current := range f.radiusAuthenticationHosts {
+			if current == command {
+				return "% Duplicate RADIUS authentication host\n"
+			}
+		}
+		f.radiusAuthenticationHosts = append(f.radiusAuthenticationHosts, command)
+		return ""
+	case strings.HasPrefix(command, "no radius-server authentication host "):
+		wanted := strings.TrimPrefix(command, "no ")
+		for i, current := range f.radiusAuthenticationHosts {
+			if current == wanted {
+				f.radiusAuthenticationHosts = append(f.radiusAuthenticationHosts[:i], f.radiusAuthenticationHosts[i+1:]...)
+				break
+			}
+		}
 		return ""
 	case strings.HasPrefix(command, "network ") && f.activeRIP:
 		statement := command
